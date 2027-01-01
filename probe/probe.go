@@ -91,6 +91,11 @@ type Prober struct {
 	Port    string                                                   // nil: 443
 	Timeout time.Duration                                            // 0: 6 секунд
 
+	// Control привязывает соединения к сетевой карте, чтобы проверка не ушла в VPN.
+	Control func(network, address string, c syscall.RawConn) error
+	// Via соединяет через встроенный обход (Мак). QUIC тогда не проверяется.
+	Via func(ctx context.Context, addr string, lane bool) (net.Conn, error)
+
 	mu   sync.Mutex
 	ips  map[string]*ipEntry
 	node string
@@ -183,9 +188,12 @@ func (p *Prober) dial(ctx context.Context, host string, lane bool) (net.Conn, er
 		return nil, err
 	}
 	addr := net.JoinHostPort(ip, p.port())
+	if p.Via != nil {
+		return p.Via(ctx, addr, lane)
+	}
 	if !lane {
 		for {
-			c, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+			c, err := (&net.Dialer{Control: p.Control}).DialContext(ctx, "tcp4", addr)
 			if err != nil || !inLane(c.LocalAddr()) {
 				return c, err
 			}
@@ -193,7 +201,7 @@ func (p *Prober) dial(ctx context.Context, host string, lane bool) (net.Conn, er
 		}
 	}
 	for range 40 {
-		d := net.Dialer{LocalAddr: &net.TCPAddr{Port: p.lanePort()}}
+		d := net.Dialer{LocalAddr: &net.TCPAddr{Port: p.lanePort()}, Control: p.Control}
 		var c net.Conn
 		if c, err = d.DialContext(ctx, "tcp4", addr); err == nil || !portBusy(err) {
 			return c, err
@@ -372,7 +380,20 @@ func (p *Prober) ytVideo(ctx context.Context, lane bool) error {
 	if host == "" {
 		host = "redirector.googlevideo.com"
 	}
-	_, err := p.get(ctx, "https://"+host+"/generate_204", lane, 1<<10, nil)
+	return again(func() error {
+		_, err := p.get(ctx, "https://"+host+"/generate_204", lane, 1<<10, nil)
+		return err
+	})
+}
+
+// again повторяет один раз, если соединение оборвали. Запрет 2.0 (файл
+// wssize-retry.lua) сам рвёт первое соединение с новым видеоузлом, чтобы
+// браузер открыл его заново уже с нужными настройками. Провайдер оборвёт и второе.
+func again(f func() error) error {
+	err := f()
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.Errno(10054)) {
+		err = f()
+	}
 	return err
 }
 
@@ -440,6 +461,9 @@ func (p *Prober) dcGate(ctx context.Context, lane bool) error {
 
 func (p *Prober) quic(ctx context.Context, lane bool) error {
 	const host = "www.youtube.com"
+	if p.Via != nil {
+		return errors.New("на Маке обход работает без QUIC")
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.quicWait())
 	defer cancel()
 	ip, err := p.ip(ctx, host)
@@ -452,11 +476,16 @@ func (p *Prober) quic(ctx context.Context, lane bool) error {
 	}
 	var pc *net.UDPConn
 	for range 40 {
-		la := &net.UDPAddr{}
+		la := &net.UDPAddr{IP: net.IPv4zero}
 		if lane {
 			la.Port = p.lanePort()
 		}
-		if pc, err = net.ListenUDP("udp4", la); err == nil || !portBusy(err) {
+		var l net.PacketConn
+		if l, err = (&net.ListenConfig{Control: p.Control}).ListenPacket(ctx, "udp4", la.String()); err == nil {
+			pc = l.(*net.UDPConn)
+			break
+		}
+		if !portBusy(err) {
 			break
 		}
 	}
@@ -492,18 +521,24 @@ func (p *Prober) speed(ctx context.Context, lane bool) (kbps int64) {
 	const file = "/v2/cimg/android/blobs/sha256:6fd8bdac3da660bde7bd0b6f2b6a46e1b686afb74b9a4614def32532b73f5eaa"
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	c, err := p.dial(ctx, front, lane)
+	var t *utls.UConn
+	err := again(func() error {
+		c, err := p.dial(ctx, front, lane)
+		if err != nil {
+			return err
+		}
+		dl, _ := ctx.Deadline()
+		c.SetDeadline(dl)
+		// Сертификат тут не проверяется: имя заведомо чужое, а скачанное сразу выбрасывается.
+		if t, err = p.chrome(ctx, c, sni, true, true); err != nil {
+			c.Close()
+		}
+		return err
+	})
 	if err != nil {
 		return 0
 	}
-	defer c.Close()
-	dl, _ := ctx.Deadline()
-	c.SetDeadline(dl)
-	// Сертификат тут не проверяется: имя заведомо чужое, а скачанное сразу выбрасывается.
-	t, err := p.chrome(ctx, c, sni, true, true)
-	if err != nil {
-		return 0
-	}
+	defer t.Close()
 	fmt.Fprintf(t, "GET %s HTTP/1.1\r\nHost: mirror.gcr.io\r\nUser-Agent: %s\r\nRange: bytes=0-6291455\r\nConnection: close\r\n\r\n", file, chromeUA)
 	res, err := http.ReadResponse(bufio.NewReader(t), nil)
 	if err != nil || (res.StatusCode != 200 && res.StatusCode != 206) {

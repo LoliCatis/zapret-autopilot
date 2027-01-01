@@ -29,6 +29,7 @@ type world struct {
 	noUDP bool
 	cut   bool // обрыв после 16 КБ
 	reset string
+	once  bool // оборвать только первое соединение
 }
 
 func (w *world) saw(addr string) {
@@ -90,7 +91,13 @@ func setup(t *testing.T) (*world, *Prober) {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	srv := &http.Server{Handler: h, TLSConfig: &tls.Config{NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(c *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if w.reset != "" && c.ServerName == w.reset {
+			w.mu.Lock()
+			hit := w.reset != "" && c.ServerName == w.reset
+			if hit && w.once {
+				w.reset = ""
+			}
+			w.mu.Unlock()
+			if hit {
 				c.Conn.(*net.TCPConn).SetLinger(0)
 				c.Conn.Close()
 			}
@@ -161,6 +168,19 @@ func TestReset(t *testing.T) {
 	c := p.One(context.Background(), DCApi, true)
 	if c.OK || c.Detail == "" {
 		t.Errorf("обрыв рукопожатия не замечен: %+v", c)
+	}
+}
+
+// Запрет сам рвёт первое соединение с новым видеоузлом, браузер открывает второе.
+func TestFirstResetIsNotBlock(t *testing.T) {
+	w, p := setup(t)
+	w.reset, w.once = "redirector.googlevideo.com", true
+	if c := p.One(context.Background(), YTVideo, false); !c.OK {
+		t.Fatal(c.Detail)
+	}
+	w.reset, w.once = "redirector.googlevideo.com", false
+	if c := p.One(context.Background(), YTVideo, false); c.OK {
+		t.Fatal("настоящий обрыв не замечен")
 	}
 }
 

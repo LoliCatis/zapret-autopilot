@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZapretVPN</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside>
+  <button id="power" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 6.8a8 8 0 1 0 11.4 0"/></svg></button>
+  <h1 id="head">Выключено</h1>
+  <p id="sub"></p>
+
+  <fieldset id="modes">
+    <legend>Через VPN пускать</legend>
+    <label><input type="radio" name="mode" value="apps"><span><b>Выбранное</b><small>остальному помогает запрет</small></span></label>
+    <label><input type="radio" name="mode" value="all"><span><b>Всё</b><small>запрет выключается</small></span></label>
+    <label><input type="radio" name="mode" value="none"><span><b>Ничего</b><small>работает только запрет</small></span></label>
+  </fieldset>
+
+  <button id="server" type="button" class="server"><small>Сервер</small><b id="srvname"></b></button>
+</aside>
+
+<main>
+  <nav role="tablist">
+    <button role="tab" data-tab="roads" aria-selected="true">Кто куда идёт</button>
+    <button role="tab" data-tab="apps" aria-selected="false">Приложения и сайты</button>
+    <button role="tab" data-tab="conns" aria-selected="false">Подключения</button>
+    <button role="tab" data-tab="zapret" aria-selected="false">Запрет</button>
+    <button role="tab" data-tab="log" aria-selected="false">Журнал</button>
+  </nav>
+  <p id="note" role="alert" hidden></p>
+
+  <section id="tab-roads">
+    <div class="lane vpn"><header><h2>Через VPN</h2><p id="lane-vpn-s"></p></header><div class="chips" id="lane-vpn"></div></div>
+    <div class="lane zap"><header><h2>Через запрет</h2><p id="lane-zap-s"></p></header><div class="chips" id="lane-zap"></div></div>
+    <div class="lane dir"><header><h2>Напрямую</h2><p>всё остальное, домашняя сеть и принтеры</p></header><div class="chips" id="lane-dir"></div></div>
+  </section>
+
+  <section id="tab-apps" hidden>
+    <div class="cols">
+      <div>
+        <div class="row"><input id="find" type="search" placeholder="Найти приложение" aria-label="Найти приложение"><button id="again" type="button" class="plain">Обновить</button></div>
+        <ul id="applist" class="list"></ul>
+        <p class="hint">Нет нужного? Открой его и нажми «Обновить».</p>
+      </div>
+      <div>
+        <h2>Сайты через VPN</h2>
+        <p class="hint">По одному в строке, например example.com. Поддомены входят сами.</p>
+        <textarea id="sites" rows="9" spellcheck="false" aria-label="Сайты через VPN"></textarea>
+        <button id="savesites" type="button">Сохранить сайты</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-conns" hidden>
+    <ul id="profiles" class="profiles"></ul>
+    <form id="add">
+      <h2>Добавить подключение</h2>
+      <p class="hint">Файл .conf из личного кабинета Amnezia, ссылка vless, vmess, trojan, ss, hysteria2, tuic или адрес подписки.</p>
+      <textarea id="text" rows="4" spellcheck="false" autocomplete="off" placeholder="Вставь ссылку или текст файла" aria-label="Ссылка или текст файла"></textarea>
+      <div class="row">
+        <input id="name" type="text" placeholder="Название, можно не писать" aria-label="Название" autocomplete="off">
+        <label class="btn plain">Выбрать файл<input id="file" type="file" accept=".conf,.txt,.yaml,.yml,.vpn" hidden></label>
+        <button>Добавить</button>
+      </div>
+      <p class="hint">Ключи хранятся на этом компьютере зашифрованными и никуда не отправляются.</p>
+    </form>
+  </section>
+
+  <section id="tab-zapret" hidden>
+    <div class="row"><div class="grow"><h2 id="zname"></h2><p id="ztext" class="hint"></p></div><button id="rerank" type="button" class="plain">Подобрать заново</button></div>
+    <progress id="zbar" hidden></progress>
+    <ol id="best" class="best"></ol>
+  </section>
+
+  <section id="tab-log" hidden><pre id="logs"></pre></section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
