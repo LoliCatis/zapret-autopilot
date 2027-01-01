@@ -10,13 +10,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -36,6 +40,7 @@ import (
 	"zapret-autopilot/pilot"
 	"zapret-autopilot/probe"
 	"zapret-autopilot/release"
+	"zapret-autopilot/selfup"
 	"zapret-autopilot/winsys"
 )
 
@@ -46,8 +51,30 @@ func TestMain(m *testing.M) {
 	case "cs2.exe", "faceitclient.exe":
 		time.Sleep(time.Minute)
 		os.Exit(0)
+	case "zapretautopilot.exe":
+		fakeNew()
 	}
 	os.Exit(m.Run())
+}
+
+// fakeNew играет новую версию автопилота.
+func fakeNew() {
+	v, mode, _ := strings.Cut(os.Getenv("FAKE_NEW"), " ")
+	if len(os.Args) > 1 && os.Args[1] == "selftest" {
+		fmt.Println("ZapretAutopilot", v)
+		os.Exit(0)
+	}
+	if free, ok := winsys.OneCopy(); !ok || mode == "crash" {
+		os.Exit(1) // прежняя версия не уступила место или новая сломана
+	} else if mode == "ok" {
+		version = v
+		confirm()
+		time.Sleep(3 * time.Second)
+		free()
+	} else {
+		time.Sleep(time.Minute) // зависла
+	}
+	os.Exit(0)
 }
 
 func fakeEngine() {
@@ -197,7 +224,16 @@ func archive(t *testing.T, ver string, engine []byte) []byte {
 	return b.Bytes()
 }
 
-func TestWholeProgram(t *testing.T) {
+// stand готовит мир для целой программы: подставные GitHub, сайты и движок.
+type stand struct {
+	*lab
+	a         *app
+	engine    []byte
+	ver       string
+	published time.Time
+}
+
+func newStand(t *testing.T) *stand {
 	if os.Getenv("REAL_RELEASE") == "" {
 		t.Skip("REAL_RELEASE не задан")
 	}
@@ -218,19 +254,20 @@ func TestWholeProgram(t *testing.T) {
 	h := sha256.Sum256(engine)
 
 	// подставной GitHub
-	ver, published := "2.0.0", time.Now().Add(-72*time.Hour)
+	w := &stand{lab: l, engine: engine, ver: "2.0.0", published: time.Now().Add(-72 * time.Hour)}
 	zips := map[string][]byte{"2.0.0": archive(t, "2.0.0", engine), "2.0.1": archive(t, "2.0.1", engine)}
 	var gh *httptest.Server
-	gh = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	gh = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		ver := w.ver
 		if r.URL.Path == "/api" {
 			s := sha256.Sum256(zips[ver])
-			fmt.Fprintf(w, `{"tag_name":%q,"published_at":%q,"assets":[{"name":"zapret-discord-youtube-%s.zip","browser_download_url":"%s/dl/%s/zapret-discord-youtube-%s.zip","digest":"sha256:%s"}]}`,
-				ver, published.UTC().Format(time.RFC3339), ver, gh.URL, ver, ver, hex.EncodeToString(s[:]))
+			fmt.Fprintf(rw, `{"tag_name":%q,"published_at":%q,"assets":[{"name":"zapret-discord-youtube-%s.zip","browser_download_url":"%s/dl/%s/zapret-discord-youtube-%s.zip","digest":"sha256:%s"}]}`,
+				ver, w.published.UTC().Format(time.RFC3339), ver, gh.URL, ver, ver, hex.EncodeToString(s[:]))
 			return
 		}
-		w.Write(zips[strings.Split(r.URL.Path, "/")[2]])
+		rw.Write(zips[strings.Split(r.URL.Path, "/")[2]])
 	}))
-	defer gh.Close()
+	t.Cleanup(gh.Close)
 
 	a, err := open()
 	if err != nil {
@@ -244,20 +281,29 @@ func TestWholeProgram(t *testing.T) {
 	a.eng.Settle = 1500 * time.Millisecond
 
 	l.set(func(_, act string) bool { return strings.HasPrefix(act, "S_two") })
+	w.a = a
+	return w
+}
+
+// wait ждёт, пока f станет правдой.
+func (l *lab) wait(t *testing.T, what string, d time.Duration, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if f() {
+			t.Log("получилось:", what)
+			return
+		}
+	}
+	t.Fatalf("не дождалась: %s. основная %q, пробная %q", what, l.get("main"), l.get("probe"))
+}
+
+func TestWholeProgram(t *testing.T) {
+	s := newStand(t)
+	l, a, engine := s.lab, s.a, s.engine
 	ctx, cancel := context.WithCancel(context.Background())
 	fin := make(chan error, 1)
-	go func() { fin <- a.withEngine(ctx, func() error { return a.autopilot(ctx) }) }()
-
-	wait := func(what string, d time.Duration, f func() bool) {
-		t.Helper()
-		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			if f() {
-				t.Log("получилось:", what)
-				return
-			}
-		}
-		t.Fatalf("не дождалась: %s. основная %q, пробная %q", what, l.get("main"), l.get("probe"))
-	}
+	go func() { fin <- a.work(ctx) }()
+	wait := func(what string, d time.Duration, f func() bool) { t.Helper(); l.wait(t, what, d, f) }
 	wait("сама поставила релиз и выбрала S_two", 40*time.Second, func() bool { return l.get("main") == "S_two 2.0.0" })
 
 	l.set(func(_, act string) bool { return strings.HasPrefix(act, "S_three") })
@@ -304,7 +350,7 @@ func TestWholeProgram(t *testing.T) {
 	}
 
 	// обновление: новая версия хуже, потом лучше
-	ver = "2.0.1"
+	s.ver = "2.0.1"
 	try := func(want string) {
 		t.Helper()
 		p, err := a.pilot()
@@ -322,12 +368,12 @@ func TestWholeProgram(t *testing.T) {
 		a.eng.StopMain()
 		time.Sleep(200 * time.Millisecond)
 	}
-	published = time.Now()
+	s.published = time.Now()
 	try("S_one 2.0.0") // слишком свежая
 	if _, err := os.Stat(a.relDir("2.0.1")); err == nil {
 		t.Error("свежую версию скачала раньше времени")
 	}
-	published = time.Now().Add(-72 * time.Hour)
+	s.published = time.Now().Add(-72 * time.Hour)
 	l.set(func(_, act string) bool { return strings.HasSuffix(act, "2.0.0") })
 	try("S_one 2.0.0")
 	if a.st.Rejected["2.0.1"] == "" || a.st.Version != "2.0.0" {
@@ -352,6 +398,104 @@ func TestWholeProgram(t *testing.T) {
 	if b.st.Version != "2.0.1" || b.st.Pilot.Current == "" || b.st.Pilot.Current != a.st.Pilot.Current {
 		t.Errorf("память: %s %s", b.st.Version, b.st.Pilot.Current)
 	}
+}
+
+// Автопилот во время работы находит свою новую версию и уступает ей место.
+func TestSelfUpdateWhole(t *testing.T) {
+	s := newStand(t)
+	a := s.a
+	old := rules
+	rules = func() pilot.Rules { r := old(); r.FirstUpdate, r.Update = 0, 500*time.Millisecond; return r }
+	defer func() { rules = old }()
+	startWait = 3 * time.Second
+
+	dir := t.TempDir()
+	myPath = filepath.Join(dir, "ZapretAutopilot.exe")
+	os.WriteFile(myPath, []byte("прежняя"), 0o755)
+	pub, key, _ := ed25519.GenerateKey(nil)
+	selfKey = base64.StdEncoding.EncodeToString(pub)
+	var mu sync.Mutex
+	next, code := "", 404 // сначала репозиторий закрыт
+	set := func(v, mode string, c int) {
+		os.Setenv("FAKE_NEW", v+" "+mode)
+		mu.Lock()
+		next, code = v, c
+		mu.Unlock()
+	}
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	f, _ := z.Create("ZapretAutopilot/ZapretAutopilot.exe")
+	f.Write(s.engine)
+	z.Close()
+	sum := sha256.Sum256(buf.Bytes())
+	var gh *httptest.Server
+	gh = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		v, c := next, code
+		mu.Unlock()
+		n := gh.URL + "/dl/v" + v + "/" + selfup.File(v)
+		switch {
+		case c != 200:
+			w.WriteHeader(c)
+		case r.URL.Path == "/api":
+			fmt.Fprintf(w, `[{"tag_name":"v%s","prerelease":true,"assets":[{"browser_download_url":%q},{"browser_download_url":%q}]}]`, v, n, n+".sig")
+		case strings.HasSuffix(r.URL.Path, ".sig"):
+			io.WriteString(w, selfup.Sign(key, v, int64(buf.Len()), hex.EncodeToString(sum[:])))
+		default:
+			w.Write(buf.Bytes())
+		}
+	}))
+	defer gh.Close()
+	selfAPI, selfBase = gh.URL+"/api", gh.URL+"/dl/"
+
+	journal := func() string { b, _ := os.ReadFile(filepath.Join(a.root, "autopilot.log")); return string(b) }
+	s.set(func(_, act string) bool { return strings.HasPrefix(act, "S_two") })
+	free, ok := winsys.OneCopy()
+	if !ok {
+		t.Fatal("место занято")
+	}
+	a.free = free
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fin := make(chan error, 1)
+	go func() { fin <- a.work(ctx) }()
+	s.wait(t, "закрытый репозиторий не мешает работать", 30*time.Second, func() bool {
+		return strings.Contains(journal(), "проверить не удалось: GitHub ответил 404") && s.get("main") == "S_two 2.0.0"
+	})
+	for _, mode := range []string{"crash", "hang"} {
+		v := map[string]string{"crash": "0.90", "hang": "0.91"}[mode]
+		set(v, mode, 200)
+		s.wait(t, "неудачная версия ("+mode+") отменена, обход снова работает", 30*time.Second, func() bool {
+			return strings.Contains(journal(), "Автопилот "+v+" не заработал") && s.get("main") == "S_two 2.0.0"
+		})
+		if b, _ := os.ReadFile(myPath); string(b) != "прежняя" {
+			t.Fatal("прежняя программа не вернулась")
+		}
+	}
+	set("0.92", "ok", 200)
+	select {
+	case err := <-fin:
+		if !errors.Is(err, errMoved) {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("новая версия не встала")
+	}
+	if s.get("main") != "" || s.get("probe") != "" {
+		t.Error("движок прежней версии не остановлен")
+	}
+	if b, _ := os.ReadFile(myPath); !bytes.Equal(b, s.engine) {
+		t.Error("новая программа не на месте")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "ZapretAutopilot.old-"+version+".exe")); string(b) != "прежняя" {
+		t.Error("прежняя версия не сохранена")
+	}
+	var st State
+	b, _ := os.ReadFile(a.stateFile())
+	if json.Unmarshal(b, &st); st.Pilot.Current != "general (S_two)" || st.Version != "2.0.0" {
+		t.Errorf("память потеряна: %+v", st)
+	}
+	time.Sleep(3500 * time.Millisecond) // новая версия закроется сама
 }
 
 func quiet() *log.Logger { return log.New(io.Discard, "", 0) }

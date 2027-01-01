@@ -58,7 +58,7 @@ type Rules struct {
 	FullEvery, WeeklyFull time.Duration
 	Finalists, Tries      int
 	Between               time.Duration
-	Update                time.Duration
+	FirstUpdate, Update   time.Duration
 }
 
 func DefaultRules() Rules {
@@ -66,7 +66,8 @@ func DefaultRules() Rules {
 		Tick: 3 * time.Second, Check: time.Minute, Recheck: 10 * time.Second, Fails: 3,
 		Probation: 2 * time.Minute, Cooldown: 10 * time.Minute, MaxPerHour: 3,
 		FullEvery: 6 * time.Hour, WeeklyFull: 7 * 24 * time.Hour,
-		Finalists: 5, Tries: 5, Between: 1500 * time.Millisecond, Update: 12 * time.Hour,
+		Finalists: 5, Tries: 5, Between: 500 * time.Millisecond,
+		FirstUpdate: 5 * time.Minute, Update: 12 * time.Hour,
 	}
 }
 
@@ -100,6 +101,7 @@ type Pilot struct {
 	S     []flowseal.Strategy
 	Save  func()
 	Every func(ctx context.Context) // обновление; зовётся раз в R.Update, если ничего не мешает
+	Show  func(Event)               // показывает перебор на экране; nil: строки идут в журнал
 
 	turn                  int
 	nextCheck, nextUpdate time.Time
@@ -108,6 +110,55 @@ type Pilot struct {
 	up                    bool // мы сами включили основную и не выключали
 	said                  string
 	misses                int
+}
+
+// Stage это место в переборе.
+type Stage int
+
+const (
+	Testing   Stage = iota // начали проверять стратегию N из Of
+	Tested                 // проверили: Report или Err
+	Final                  // стратегия вышла в финал, N из Of
+	FinalTry               // попытка Try из Tries в финале: Bad или Err
+	FinalDone              // финал стратегии закончен: Score
+)
+
+// Event рассказывает экрану, что происходит в переборе.
+type Event struct {
+	Stage      Stage
+	N, Of      int
+	Try, Tries int
+	Name       string
+	Report     probe.Report
+	Bad        []string // что из важного не открылось
+	Err        error    // движок не запустился
+	Score      Score
+}
+
+// tell показывает событие и пишет короткую строку в журнал.
+func (p *Pilot) tell(e Event) {
+	if p.Show != nil {
+		p.Show(e)
+		return
+	}
+	if s := e.Line(); s != "" {
+		p.W.Log("%s", s)
+	}
+}
+
+// Line это событие одной строкой, для журнала.
+func (e Event) Line() string {
+	switch {
+	case e.Stage == Tested && e.Err != nil:
+		return fmt.Sprintf("  %d из %d  %s: не запустилась (%v)", e.N, e.Of, e.Name, e.Err)
+	case e.Stage == Tested && len(e.Bad) == 0:
+		return fmt.Sprintf("  %d из %d  %s: всё открылось", e.N, e.Of, e.Name)
+	case e.Stage == Tested:
+		return fmt.Sprintf("  %d из %d  %s: не открылось %d (%s)", e.N, e.Of, e.Name, len(e.Bad), join(e.Bad))
+	case e.Stage == FinalDone:
+		return fmt.Sprintf("  финал  %s: %d из %d, скорость %s", e.Name, e.Score.Passed, e.Tries, Speed(e.Score.KBps))
+	}
+	return ""
 }
 
 var (
@@ -149,22 +200,22 @@ func (g Guard) busy() string {
 // запущена, продолжает работать.
 func (p *Pilot) Rank(ctx context.Context, list []flowseal.Strategy, base probe.Report) ([]Score, error) {
 	defer p.E.StopProbe()
-	try := func(s flowseal.Strategy, speed bool) (probe.Report, error) {
+	// broke: движок с этой стратегией не запустился, остальным это не мешает.
+	try := func(s flowseal.Strategy, speed bool) (r probe.Report, broke, err error) {
 		if b := p.W.Guard().busy(); b != "" {
-			return nil, fmt.Errorf("%w: %s", errStopped, b)
+			return nil, nil, fmt.Errorf("%w: %s", errStopped, b)
 		}
 		if err := p.E.StartProbe(s); err != nil {
-			p.W.Log("  %s: не запустилась (%v)", s.Name, err)
-			return probe.Report{}, ctx.Err()
+			return probe.Report{}, err, ctx.Err()
 		}
-		r := p.P.Full(ctx, true, speed)
+		r = p.P.Full(ctx, true, speed)
 		if err := p.E.StopProbe(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if err := p.W.Sleep(ctx, p.R.Between); err != nil {
-			return nil, err
+		if ctx.Err() != nil { // прервали посреди проверки: такой итог не показываем
+			return nil, nil, ctx.Err()
 		}
-		return r, nil
+		return r, nil, p.W.Sleep(ctx, p.R.Between)
 	}
 	type cand struct {
 		s   flowseal.Strategy
@@ -175,16 +226,13 @@ func (p *Pilot) Rank(ctx context.Context, list []flowseal.Strategy, base probe.R
 	var cs []cand
 	mainOK := p.E.MainAlive() && p.P.One(ctx, probe.DCApi, false).OK
 	for i, s := range list {
-		r, err := try(s, false)
+		p.tell(Event{Stage: Testing, N: i + 1, Of: len(list), Name: s.Name})
+		r, broke, err := try(s, false)
 		if err != nil {
 			return nil, err
 		}
 		bad := r.Failed(base)
-		if len(bad) == 0 {
-			p.W.Log("  %d из %d  %s: всё открылось", i+1, len(list), s.Name)
-		} else {
-			p.W.Log("  %d из %d  %s: не открылось %d (%s)", i+1, len(list), s.Name, len(bad), join(bad))
-		}
+		p.tell(Event{Stage: Tested, N: i + 1, Of: len(list), Name: s.Name, Report: r, Bad: bad, Err: broke})
 		cs = append(cs, cand{s, r, len(bad), total(r)})
 		if (i+1)%6 == 0 {
 			if !p.P.Online(ctx) {
@@ -205,21 +253,29 @@ func (p *Pilot) Rank(ctx context.Context, list []flowseal.Strategy, base probe.R
 	if len(cs) > p.R.Finalists {
 		cs = cs[:p.R.Finalists]
 	}
-	var out []Score
+	finals := 0
 	for _, c := range cs {
+		if c.bad == 0 {
+			finals++
+		}
+	}
+	var out []Score
+	for i, c := range cs {
 		if c.bad > 0 {
 			out = append(out, Score{Name: c.s.Name, Ms: c.ms, Failed: c.r.Failed(base)})
 			continue
 		}
+		p.tell(Event{Stage: Final, N: i + 1, Of: finals, Name: c.s.Name})
 		sc := Score{Name: c.s.Name, Passed: 1, Ms: c.ms}
 		if c.r[probe.YTQuic].OK {
 			sc.Quic = 1
 		}
 		for n := 1; n < p.R.Tries; n++ {
-			r, err := try(c.s, n == 1)
+			r, broke, err := try(c.s, n == 1)
 			if err != nil {
 				return nil, err
 			}
+			p.tell(Event{Stage: FinalTry, Try: n + 1, Tries: p.R.Tries, Name: c.s.Name, Report: r, Bad: r.Failed(base), Err: broke})
 			if r.Pass(base) {
 				sc.Passed++
 			} else {
@@ -232,7 +288,7 @@ func (p *Pilot) Rank(ctx context.Context, list []flowseal.Strategy, base probe.R
 			sc.Ms += total(r)
 		}
 		sc.Ms /= int64(p.R.Tries)
-		p.W.Log("  финал  %s: %d из %d, скорость %s", sc.Name, sc.Passed, p.R.Tries, Speed(sc.KBps))
+		p.tell(Event{Stage: FinalDone, Tries: p.R.Tries, Name: sc.Name, Score: sc})
 		out = append(out, sc)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return better(out[i], out[j]) })
@@ -315,7 +371,7 @@ func (p *Pilot) FullRank(ctx context.Context) error {
 
 // Run держит связь, пока не отменят ctx.
 func (p *Pilot) Run(ctx context.Context) error {
-	p.nextUpdate = p.W.Now().Add(5 * time.Minute)
+	p.nextUpdate = p.W.Now().Add(p.R.FirstUpdate)
 	for ctx.Err() == nil {
 		if err := p.Step(ctx); err != nil && ctx.Err() == nil {
 			return err

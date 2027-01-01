@@ -1,6 +1,8 @@
 package winsys
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -63,15 +65,36 @@ func TestCommandLine(t *testing.T) {
 	}
 }
 
-func TestPortsClash(t *testing.T) {
-	for in, want := range map[string]bool{
-		"Protocol tcp Dynamic Port Range\r\nStart Port      : 49152\r\nNumber of Ports : 16384\r\n": false,
-		"Диапазон\r\nНачальный порт : 1025\r\nЧисло портов : 64510\r\n":                             true,
-		"Начальный порт : 1025\r\nЧисло портов : 5000\r\n":                                          false,
-		"": false,
+func TestPorts(t *testing.T) {
+	for _, c := range []struct {
+		in     string
+		want   string
+		shared int
+	}{
+		{"Protocol tcp Dynamic Port Range\r\nStart Port      : 49152\r\nNumber of Ports : 16384\r\n", "tcp: начало 49152, количество 16384 (49152-65535)", 0},
+		{"Диапазон\r\nНачальный порт : 1025\r\nЧисло портов : 64510\r\n", "tcp: начало 1025, количество 64510 (1025-65534)", 1000},
+		{"Начальный порт : 1025\r\nЧисло портов : 5000\r\n", "tcp: начало 1025, количество 5000 (1025-6024)", 0},
+		{"Начальный порт : 41500\r\nЧисло портов : 10000\r\n", "tcp: начало 41500, количество 10000 (41500-51499)", 500},
+		{"", "tcp: не прочитались (не поняла ответ netsh)", 0},
 	} {
-		if portsClash(in) != want {
-			t.Errorf("%q", in)
+		p := parsePorts("tcp", c.in)
+		if p.String() != c.want || p.Shared() != c.shared {
+			t.Errorf("%q: %q, общих %d", c.in, p, p.Shared())
 		}
+	}
+}
+
+func TestReady(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "engine.log")
+	if ready(p) {
+		t.Error("журнала ещё нет")
+	}
+	os.WriteFile(p, []byte("we have 3 user defined desync profile(s)\n"), 0o644)
+	if ready(p) {
+		t.Error("перехват ещё не начался")
+	}
+	os.WriteFile(p, []byte("windivert initialized. capture is started.\n"), 0o644)
+	if !ready(p) {
+		t.Error("не увидела начало перехвата")
 	}
 }

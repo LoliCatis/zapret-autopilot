@@ -1,6 +1,6 @@
 Нужен Go 1.26 или новее. В этой папке:
 
-  go test ./flowseal ./release ./probe ./pilot
+  go test ./flowseal ./release ./probe ./pilot ./screen ./selfup
   GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ZapretAutopilot.exe .
 
 Проверка стратегий на настоящем релизе: FLOWSEAL_DIRS=<папка релиза> go test ./flowseal ./release
@@ -11,5 +11,12 @@ flowseal  читает файлы стратегий, bat не запускае�
 release   скачивает релиз и сверяет суммы
 probe     проверки YouTube, Discord и обычных сайтов
 pilot     правила выбора, слежения, смены и отката
+screen    меню и таблицы в консоли
+selfup    обновление самого автопилота, проверка подписи
 winsys    процессы, службы, драйвер, запуск winws2
 main.go   меню и сборка всего вместе
+self_windows.go  замена программы на новую версию и возврат прежней
+tools/sign  подпись релиза, закрытый ключ хранится вне репозитория
+
+У релиза два файла: ZapretAutopilot-ВЕРСИЯ.zip и такой же с .sig на конце.
+Без .sig программа обновление не увидит. Метка релиза: vВЕРСИЯ.

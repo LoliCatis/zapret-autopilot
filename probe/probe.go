@@ -92,15 +92,21 @@ type Prober struct {
 	Timeout time.Duration                                            // 0: 6 секунд
 
 	mu   sync.Mutex
-	ips  map[string]ipEntry
+	ips  map[string]*ipEntry
 	node string
 	next atomic.Uint32
 }
 
 type ipEntry struct {
+	mu sync.Mutex
 	ip string
 	at time.Time
 }
+
+// quicWait: QUIC отвечает за доли секунды или не отвечает совсем. Проверка
+// необязательная, поэтому ждём её вдвое меньше остальных, 3 секунды. За это
+// время первый пакет успевает уйти повторно несколько раз.
+func (p *Prober) quicWait() time.Duration { return p.timeout() / 2 }
 
 func (p *Prober) timeout() time.Duration {
 	if p.Timeout > 0 {
@@ -119,9 +125,18 @@ func (p *Prober) port() string {
 // ip запоминает адрес на 10 минут, чтобы все стратегии сравнивались на одном сервере.
 func (p *Prober) ip(ctx context.Context, host string) (string, error) {
 	p.mu.Lock()
-	e, ok := p.ips[host]
+	e := p.ips[host]
+	if e == nil {
+		if p.ips == nil {
+			p.ips = map[string]*ipEntry{}
+		}
+		e = &ipEntry{}
+		p.ips[host] = e
+	}
 	p.mu.Unlock()
-	if ok && time.Since(e.at) < 10*time.Minute {
+	e.mu.Lock() // проверки идут разом: адрес одного сайта ищем один раз
+	defer e.mu.Unlock()
+	if e.ip != "" && time.Since(e.at) < 10*time.Minute {
 		return e.ip, nil
 	}
 	look := p.Resolve
@@ -142,13 +157,8 @@ func (p *Prober) ip(ctx context.Context, host string) (string, error) {
 	if err != nil || len(as) == 0 {
 		return "", fmt.Errorf("DNS не нашёл адрес: %w", err)
 	}
-	p.mu.Lock()
-	if p.ips == nil {
-		p.ips = map[string]ipEntry{}
-	}
-	p.ips[host] = ipEntry{as[0], time.Now()}
-	p.mu.Unlock()
-	return as[0], nil
+	e.ip, e.at = as[0], time.Now()
+	return e.ip, nil
 }
 
 func (p *Prober) lanePort() int {
@@ -222,11 +232,11 @@ type page struct {
 	status int
 	n      int64
 	body   []byte
-	dur    time.Duration
+	passed time.Duration // когда пришли первые minPage байт
 }
 
-// get качает url до max байт.
-func (p *Prober) get(ctx context.Context, raw string, lane bool, max int64) (page, error) {
+// get качает url до max байт. enough разрешает остановиться раньше.
+func (p *Prober) get(ctx context.Context, raw string, lane bool, max int64, enough func([]byte) bool) (page, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout())
 	defer cancel()
 	start := time.Now()
@@ -270,17 +280,36 @@ func (p *Prober) get(ctx context.Context, raw string, lane bool, max int64) (pag
 		}
 	}
 	defer res.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(res.Body, max))
-	return page{res.StatusCode, int64(len(b)), b, time.Since(start)}, err
+	g := page{status: res.StatusCode}
+	buf := make([]byte, 32<<10)
+	for err == nil && g.n < max {
+		var n int
+		n, err = res.Body.Read(buf[:min(int64(len(buf)), max-g.n)])
+		g.body = append(g.body, buf[:n]...)
+		g.n += int64(n)
+		if g.passed == 0 && g.n >= minPage {
+			g.passed = time.Since(start)
+		}
+		if enough != nil && enough(g.body) {
+			return g, nil
+		}
+	}
+	if err == io.EOF {
+		err = nil
+	}
+	return g, err
 }
 
 func explain(err error) string {
 	var ne net.Error
+	var de *net.DNSError
 	switch {
 	case err == nil:
 		return ""
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
 		return "не ответил вовремя"
+	case errors.As(err, &de):
+		return "DNS не нашёл адрес"
 	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.Errno(10054)):
 		return "соединение оборвали"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
@@ -302,41 +331,53 @@ var nodeRe = regexp.MustCompile(`rr\d+---sn-[a-z0-9-]+\.googlevideo\.com`)
 // Блокировка «16-20 КБ» обрывает загрузку в этом месте, поэтому просим больше.
 const minPage = 64 << 10
 
-func (p *Prober) ytWeb(ctx context.Context, lane bool) error {
-	g, err := p.get(ctx, "https://www.youtube.com/watch?v=jNQXAC9IVRw", lane, 2<<20)
+// С запасом больше minPage. Дальше страницу качаем, только пока не нашли видеоузел.
+const enoughPage = 128 << 10
+
+func (p *Prober) knownNode() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.node
+}
+
+// ytWeb отдаёт время до первых 64 КБ. Вся страница весит больше мегабайта, и
+// мерить её целиком значит сравнивать скорость интернета, а не стратегии.
+func (p *Prober) ytWeb(ctx context.Context, lane bool) (time.Duration, error) {
+	known := p.knownNode() != ""
+	g, err := p.get(ctx, "https://www.youtube.com/watch?v=jNQXAC9IVRw", lane, 2<<20, func(b []byte) bool {
+		return len(b) >= enoughPage && (known || nodeRe.Match(b))
+	})
 	if err != nil && g.n < minPage {
-		return err
+		return 0, err
 	}
 	if g.status >= 300 && g.status < 400 {
-		return nil // другой адрес, но ответил настоящий сервер
+		return 0, nil // другой адрес, но ответил настоящий сервер
 	}
 	if g.status != 200 {
-		return fmt.Errorf("ответ %d", g.status)
+		return 0, fmt.Errorf("ответ %d", g.status)
 	}
 	if g.n < minPage {
-		return fmt.Errorf("пришло только %d КБ", g.n>>10)
+		return 0, fmt.Errorf("пришло только %d КБ", g.n>>10)
 	}
 	if n := nodeRe.Find(g.body); n != nil {
 		p.mu.Lock()
 		p.node = string(n)
 		p.mu.Unlock()
 	}
-	return nil
+	return g.passed, nil
 }
 
 func (p *Prober) ytVideo(ctx context.Context, lane bool) error {
-	p.mu.Lock()
-	host := p.node
-	p.mu.Unlock()
+	host := p.knownNode()
 	if host == "" {
 		host = "redirector.googlevideo.com"
 	}
-	_, err := p.get(ctx, "https://"+host+"/generate_204", lane, 1<<10)
+	_, err := p.get(ctx, "https://"+host+"/generate_204", lane, 1<<10, nil)
 	return err
 }
 
 func (p *Prober) dcAPI(ctx context.Context, lane bool) error {
-	g, err := p.get(ctx, "https://discord.com/api/v10/gateway", lane, 4<<10)
+	g, err := p.get(ctx, "https://discord.com/api/v10/gateway", lane, 4<<10, nil)
 	if err == nil && !strings.Contains(string(g.body), "gateway.discord.gg") {
 		return fmt.Errorf("ответ %d", g.status)
 	}
@@ -399,7 +440,7 @@ func (p *Prober) dcGate(ctx context.Context, lane bool) error {
 
 func (p *Prober) quic(ctx context.Context, lane bool) error {
 	const host = "www.youtube.com"
-	ctx, cancel := context.WithTimeout(ctx, p.timeout())
+	ctx, cancel := context.WithTimeout(ctx, p.quicWait())
 	defer cancel()
 	ip, err := p.ip(ctx, host)
 	if err != nil {
@@ -477,7 +518,7 @@ func (p *Prober) speed(ctx context.Context, lane bool) (kbps int64) {
 }
 
 func (p *Prober) reach(ctx context.Context, raw string, lane bool) error {
-	_, err := p.get(ctx, raw, lane, 32<<10)
+	_, err := p.get(ctx, raw, lane, 32<<10, nil)
 	return err
 }
 
@@ -487,7 +528,10 @@ func (p *Prober) One(ctx context.Context, name string, lane bool) Check {
 	var err error
 	switch name {
 	case YTWeb:
-		err = p.ytWeb(ctx, lane)
+		var d time.Duration
+		if d, err = p.ytWeb(ctx, lane); err == nil && d > 0 {
+			return Check{OK: true, Ms: d.Milliseconds()}
+		}
 	case YTVideo:
 		err = p.ytVideo(ctx, lane)
 	case DCApi:
@@ -506,27 +550,39 @@ func (p *Prober) One(ctx context.Context, name string, lane bool) Check {
 	return result(start, err)
 }
 
-// Full делает все проверки. withSpeed добавляет замер скорости.
+// All это все проверки в том порядке, в каком их показывают.
+var All = []string{YTWeb, YTVideo, YTQuic, DCApi, DCGate, Steam, GitHub}
+
+// Full делает все проверки разом, поэтому длится столько, сколько самая долгая
+// из них. Каждая всегда доходит до конца: по числу сбоев сравнивают стратегии.
+// withSpeed добавляет замер скорости, он идёт отдельно, чтобы ничто не мешало.
 func (p *Prober) Full(ctx context.Context, lane, withSpeed bool) Report {
 	r := Report{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	run := func(names ...string) {
-		for _, n := range names {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				c := p.One(ctx, n, lane)
-				mu.Lock()
-				r[n] = c
-				mu.Unlock()
-			}()
-		}
-		wg.Wait()
+	web := make(chan struct{})
+	fresh := p.knownNode() == ""
+	for _, n := range All {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := p.One(ctx, n, lane)
+			if n == YTWeb {
+				close(web)
+			}
+			if n == YTVideo && fresh {
+				// Имени настоящего видеоузла ещё не было, проверен общий адрес.
+				// Если страница YouTube назвала узел, верим ему.
+				if <-web; p.knownNode() != "" {
+					c = p.One(ctx, n, lane)
+				}
+			}
+			mu.Lock()
+			r[n] = c
+			mu.Unlock()
+		}()
 	}
-	// Сайт YouTube первым: из него берётся имя настоящего видеоузла.
-	run(YTWeb, DCApi, Steam, GitHub)
-	run(YTVideo, DCGate, YTQuic)
+	wg.Wait()
 	if withSpeed {
 		k := p.speed(ctx, lane)
 		r[YTSpeed] = Check{OK: k > 0, KBps: k}
@@ -534,10 +590,17 @@ func (p *Prober) Full(ctx context.Context, lane, withSpeed bool) Report {
 	return r
 }
 
-// Online проверяет российские сайты: жив ли интернет вообще.
+// Online проверяет российские сайты: жив ли интернет вообще. Хватит одного.
 func (p *Prober) Online(ctx context.Context) bool {
-	for _, u := range []string{"https://ya.ru/", "https://vk.com/"} {
-		if p.reach(ctx, u, false) == nil {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sites := []string{"https://ya.ru/", "https://vk.com/"}
+	got := make(chan bool, len(sites))
+	for _, u := range sites {
+		go func() { got <- p.reach(ctx, u, false) == nil }()
+	}
+	for range sites {
+		if <-got {
 			return true
 		}
 	}

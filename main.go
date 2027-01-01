@@ -23,10 +23,11 @@ import (
 	"zapret-autopilot/pilot"
 	"zapret-autopilot/probe"
 	"zapret-autopilot/release"
+	"zapret-autopilot/screen"
 	"zapret-autopilot/winsys"
 )
 
-const version = "0.1"
+var version = "0.2" // var, а не const: в проверке обновления номер подменяет сборка
 
 const oldService = "zapret" // служба, которую ставит service.bat
 
@@ -38,6 +39,7 @@ type State struct {
 	Engines       []string          // суммы winws2.exe, разрешённые человеком
 	Timestamps    string            // как метки TCP стояли до нас
 	PausedService bool              // мы остановили службу Flowseal
+	SelfRejected  string            // версия автопилота, которая не запустилась
 	Pilot         pilot.Memory
 	Games         []string // можно дописать свои
 	Ignore        []string // процессы, на которые паузу не ставить
@@ -58,7 +60,13 @@ type app struct {
 	c    *release.Client
 	logf *os.File
 	mu   sync.Mutex
+
+	free  func()     // отпускает место единственной копии
+	stop  func()     // останавливает автопилот ради обновления самой программы
+	fresh *freshSelf // готовое к установке обновление программы
 }
+
+var scr = &screen.Screen{W: os.Stdout, Console: winsys.IsConsole(), Color: winsys.Colors(), OldCls: winsys.ClearOld}
 
 func main() {
 	os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
@@ -69,11 +77,22 @@ func main() {
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
 	}
-	if cmd == "" {
+	switch cmd {
+	case "":
 		menu(ctx)
 		return
+	case "selftest":
+		if err := selftest(); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		return
 	}
+	scr.Title("Автопилот: " + titles[cmd])
 	err := run(ctx, cmd)
+	if errors.Is(err, errMoved) {
+		return // окно осталось новой версии
+	}
 	if err != nil && ctx.Err() == nil {
 		fmt.Println("\nНе вышло:", err)
 	}
@@ -85,48 +104,73 @@ func main() {
 	}
 }
 
+var titles = map[string]string{"check": "проверка ПК", "install": "установка zapret", "rank": "поиск лучшей стратегии",
+	"try": "проба", "run": "работа", "remove": "удаление", "self": "обновление программы"}
+
 func menu(ctx context.Context) {
-	fmt.Printf(`Автопилот для zapret, версия %s
-
-  1  Проверить ПК (ничего не меняет)
-  2  Установить zapret или скачать обновление
-  3  Найти лучшую стратегию
-  4  Проба: мешает ли перебор рабочей связи
-  5  Включить автопилот
-  6  Удалить всё, что поставила программа
-  0  Выход
-
-`, version)
-	cmds := map[string]string{"1": "check", "2": "install", "3": "rank", "4": "try", "5": "run", "6": "remove"}
+	cmds := map[string]string{"1": "check", "2": "install", "3": "rank", "4": "try", "5": "run", "6": "remove", "7": "self"}
+	news := make(chan string, 1)
+	go func() { news <- selfNews(ctx) }()
+	st := screen.Status{Version: version}
+	wait := time.After(1500 * time.Millisecond) // обычно ответ успевает к первому показу
 	for ctx.Err() == nil {
-		a := ask("Номер: ")
-		if a == "0" || a == "" {
+		select {
+		case st.Update = <-news:
+		case <-wait:
+		}
+		wait = closedTimer
+		st.Zapret, st.Strategy = installed()
+		scr.Menu(st)
+		st.Note = ""
+		a, ok := askOK("  Выбери номер (0-7): ")
+		if !ok || a == "0" {
 			return
 		}
-		cmd, ok := cmds[a]
-		if !ok {
-			continue
-		}
-		if cmd == "check" {
+		cmd := cmds[a]
+		switch {
+		case a == "": // просто обновить экран
+		case cmd == "":
+			st.Note = "Такого номера нет."
+		case cmd == "check":
+			scr.Title("Автопилот: " + titles[cmd])
 			if err := check(ctx); err != nil {
-				fmt.Println("Не вышло:", err)
+				fmt.Println("\nНе вышло:", err)
 			}
-			fmt.Println()
-			continue
-		}
-		fmt.Println("Откроется новое окно, Windows спросит права администратора.")
-		if err := winsys.Elevate(cmd); err != nil {
-			fmt.Println("Без прав администратора это не работает.")
+			if ctx.Err() == nil {
+				ask("\nНажми Enter, чтобы вернуться в меню.")
+			}
+		default:
+			if err := winsys.Elevate(cmd); err != nil {
+				st.Note = "Без прав администратора это не работает."
+			} else {
+				st.Note = "Пункт " + a + " открылся в отдельном окне. Закончит, нажми тут Enter."
+			}
 		}
 	}
 }
 
+// closedTimer срабатывает сразу: ждать ответа второй раз не надо.
+var closedTimer = func() <-chan time.Time { c := make(chan time.Time); close(c); return c }()
+
+// installed читает, что стоит. Прав администратора для этого не нужно.
+func installed() (zapret, strategy string) {
+	var st State
+	b, err := os.ReadFile(filepath.Join(os.Getenv("ProgramFiles"), "ZapretAutopilot", "state.json"))
+	if err != nil || json.Unmarshal(b, &st) != nil {
+		return "", ""
+	}
+	return st.Version, st.Pilot.Current
+}
+
 var stdin = bufio.NewReader(os.Stdin)
 
-func ask(q string) string {
+func ask(q string) string { s, _ := askOK(q); return s }
+
+// askOK: false значит, что ввода больше не будет.
+func askOK(q string) (string, bool) {
 	fmt.Print(q)
-	s, _ := stdin.ReadString('\n')
-	return strings.TrimSpace(s)
+	s, err := stdin.ReadString('\n')
+	return strings.TrimSpace(s), err == nil || s != ""
 }
 
 func yes(q string) bool {
@@ -144,14 +188,16 @@ func run(ctx context.Context, cmd string) error {
 	if !winsys.IsAdmin() {
 		return errors.New("нужны права администратора, запусти программу без параметров и выбери пункт в меню")
 	}
-	if !winsys.OneCopy() {
-		return errors.New("автопилот уже открыт в другом окне")
+	free, ok := winsys.OneCopy()
+	if !ok {
+		return errors.New("автопилот уже открыт в другом окне, закрой его и повтори")
 	}
 	a, err := open()
 	if err != nil {
 		return err
 	}
-	defer a.logf.Close()
+	a.free = free
+	defer func() { a.logf.Close() }()
 	switch cmd {
 	case "install":
 		return a.install(ctx)
@@ -160,9 +206,11 @@ func run(ctx context.Context, cmd string) error {
 	case "try":
 		return a.withEngine(ctx, func() error { return a.try(ctx) })
 	case "run":
-		return a.withEngine(ctx, func() error { return a.autopilot(ctx) })
+		return a.work(ctx)
 	case "remove":
 		return a.remove()
+	case "self":
+		return a.selfNow(ctx)
 	}
 	return fmt.Errorf("не знаю команду %q", cmd)
 }
@@ -240,9 +288,9 @@ func check(ctx context.Context) error {
 		if !ok {
 			m = "[!]  "
 		}
-		s := m + fmt.Sprintf(f, x...)
-		fmt.Println(s)
-		out.WriteString(s + "\r\n")
+		s := fmt.Sprintf(f, x...)
+		scr.Mark(ok, s)
+		out.WriteString(m + s + "\r\n")
 	}
 	line(true, "%s", winsys.Version())
 	ps, err := winsys.Processes()
@@ -302,8 +350,15 @@ func check(ctx context.Context) error {
 	} else {
 		line(false, "Метки времени TCP не прочитались: %v", err)
 	}
-	if winsys.PortsClash() {
-		line(false, "Windows раздаёт программам порты %d-%d, которые нужны для перебора. Пришли мне этот отчёт, прежде чем идти дальше", probe.LaneLo, probe.LaneHi)
+	shared, all := 0, 0
+	for _, p := range winsys.DynamicPorts() {
+		line(p.Err == nil && p.Shared() == 0, "Порты Windows для программ, %s", p)
+		if n := p.Shared(); n > shared {
+			shared, all = n, p.Size
+		}
+	}
+	if shared > 0 {
+		line(false, "Из них %d пересекаются с портами для перебора %d-%d. Через них пойдёт примерно %.1f%% соединений, и обход на них не действует", shared, probe.LaneLo, probe.LaneHi, 100*float64(shared)/float64(all))
 	}
 	how := "без обхода"
 	if bypass {
@@ -312,11 +367,24 @@ func check(ctx context.Context) error {
 	if vpn != "" {
 		how = "через VPN"
 	}
-	fmt.Println("\nСмотрю, что открывается", how, "...")
-	out.WriteString("\r\nЧто открывается " + how + ":\r\n")
+	scr.Head("Что открывается " + how)
+	scr.Wait("Проверяю...")
 	p := &probe.Prober{}
-	printReport(p.Full(ctx, false, false), line)
-	line(p.Online(ctx), "Российские сайты")
+	home := make(chan bool, 1)
+	go func() { home <- p.Online(ctx) }()
+	r := p.Full(ctx, false, false)
+	scr.Report(r, func(n string) bool { return n != probe.YTQuic })
+	out.WriteString("\r\nЧто открывается " + how + ":\r\n")
+	for _, n := range probe.All {
+		out.WriteString("  " + screen.Row(n, r[n]) + "\r\n")
+	}
+	out.WriteString("\r\n")
+	fmt.Println()
+	if <-home {
+		line(true, "Российские сайты открываются")
+	} else {
+		line(false, "Российские сайты не открываются, похоже, нет интернета")
+	}
 	exe, _ := os.Executable()
 	path := filepath.Join(filepath.Dir(exe), "otchet.txt")
 	if err := os.WriteFile(path, []byte("\ufeff"+"Автопилот "+version+"\r\n"+out.String()), 0o644); err != nil {
@@ -325,17 +393,6 @@ func check(ctx context.Context) error {
 	fmt.Println("\nОтчёт сохранён:", path)
 	fmt.Println("Адресов, паролей и имён в нём нет, его можно прислать мне.")
 	return nil
-}
-
-func printReport(r probe.Report, line func(bool, string, ...any)) {
-	for _, n := range []string{probe.YTWeb, probe.YTVideo, probe.YTQuic, probe.DCApi, probe.DCGate, probe.Steam, probe.GitHub} {
-		c := r[n]
-		if c.OK {
-			line(true, "%s: %d мс", n, c.Ms)
-		} else {
-			line(false, "%s: %s", n, c.Detail)
-		}
-	}
 }
 
 // ---------- 2. установка ----------
@@ -440,6 +497,7 @@ func (a *app) withEngine(ctx context.Context, f func() error) error {
 	if _, err := a.c.Trust(ctx, a.relDir(a.st.Version), a.st.Engines); err != nil {
 		return err
 	}
+	confirm()
 	if a.st.PausedService { // прошлый раз окно закрыли грубо
 		if exists, _ := winsys.ServiceRunning(oldService); !exists {
 			a.st.PausedService = false
@@ -505,7 +563,22 @@ func (a *app) pilot() (*pilot.Pilot, error) {
 	for n, e := range bad {
 		a.say("Стратегию %s пропускаю: %v", n, e)
 	}
-	return &pilot.Pilot{W: a.w, E: a.eng, P: a.p, R: rules(), M: &a.st.Pilot, S: s, Save: a.save}, nil
+	return &pilot.Pilot{W: a.w, E: a.eng, P: a.p, R: rules(), M: &a.st.Pilot, S: s, Save: a.save, Show: a.show}, nil
+}
+
+// show рисует перебор на экране, а в журнал пишет по строке.
+func (a *app) show(e pilot.Event) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	scr.Show(e, a.st.Pilot.Base)
+	if s := e.Line(); s != "" {
+		a.note(s)
+	}
+}
+
+// note пишет только в журнал: на экране это уже видно.
+func (a *app) note(s string) {
+	fmt.Fprintf(a.logf, "%s %s\r\n", time.Now().Format("2006-01-02 15:04:05"), s)
 }
 
 // waitFree ждёт, пока закроют игру, FACEIT и VPN.
@@ -558,20 +631,14 @@ func (a *app) rank(ctx context.Context) error {
 	if err != nil && !errors.Is(err, pilot.ErrNone) {
 		return err
 	}
-	fmt.Println()
-	for i, s := range a.st.Pilot.Ranked {
-		if s.Passed > 0 {
-			a.say("%d. %s: %d из %d, QUIC %d, скорость %s", i+1, s.Name, s.Passed, p.R.Tries, s.Quic, pilot.Speed(s.KBps))
-		} else {
-			a.say("%d. %s: не открылось %s", i+1, s.Name, strings.Join(s.Failed, ", "))
-		}
-	}
 	if err != nil {
+		scr.Summary(nil, p.R.Tries, "")
 		return err
 	}
+	scr.Summary(a.st.Pilot.Ranked, p.R.Tries, a.st.Pilot.Ranked[0].Name)
 	a.st.Pilot.Current = a.st.Pilot.Ranked[0].Name
 	a.save()
-	a.say("Лучшая: %s", a.st.Pilot.Current)
+	a.note("Лучшая: " + a.st.Pilot.Current)
 	return nil
 }
 
@@ -655,12 +722,15 @@ func (a *app) autopilot(ctx context.Context) error {
 		return err
 	}
 	p.Every = func(c context.Context) { a.update(c, p) }
-	a.say("Автопилот включён. Закроешь окно, обход выключится")
+	a.say("Автопилот %s включён. Закроешь окно, обход выключится", version)
 	return p.Run(ctx)
 }
 
 // update сам ставит новый релиз. Зовётся, только когда нет игры, FACEIT и VPN.
 func (a *app) update(ctx context.Context, p *pilot.Pilot) {
+	if a.selfAuto(ctx) {
+		return // сейчас перезапустимся новой версией, zapret она проверит сама
+	}
 	in, err := a.c.Latest(ctx)
 	if err != nil {
 		a.say("Обновления не проверились: %v", err)

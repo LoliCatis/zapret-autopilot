@@ -265,13 +265,34 @@ func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
 	if settle == 0 {
 		settle = 1500 * time.Millisecond
 	}
-	select {
-	case <-p.done:
-		windows.CloseHandle(job)
-		return nil, fmt.Errorf("winws2 сразу закрылся: %s", tail(filepath.Join(e.LogDir, log)))
-	case <-time.After(settle):
-		return p, nil
+	// Движок сам пишет, что начал перехват. Если пишет не сразу, ждём как раньше.
+	end := time.After(settle)
+	look := time.NewTicker(50 * time.Millisecond)
+	defer look.Stop()
+	for {
+		select {
+		case <-p.done:
+			windows.CloseHandle(job)
+			return nil, fmt.Errorf("winws2 сразу закрылся: %s", tail(filepath.Join(e.LogDir, log)))
+		case <-end:
+			return p, nil
+		case <-look.C:
+			if !ready(filepath.Join(e.LogDir, log)) {
+				continue
+			}
+			select { // и ещё чуть-чуть: вдруг закроется сразу после этого
+			case <-p.done:
+			case <-time.After(200 * time.Millisecond):
+				return p, nil
+			}
+		}
 	}
+}
+
+// ready: в журнале движка есть строка о начале перехвата.
+func ready(path string) bool {
+	b, _ := os.ReadFile(path)
+	return bytes.Contains(b, []byte("capture is started"))
 }
 
 func tail(path string) string {
@@ -450,11 +471,40 @@ func Elevate(arg string) error {
 	return windows.ShellExecute(0, v, f, a, d, windows.SW_SHOWNORMAL)
 }
 
-// OneCopy не даёт запустить два автопилота сразу.
-func OneCopy() bool {
+// OneCopy не даёт запустить два автопилота сразу. free освобождает место для
+// новой версии при обновлении.
+func OneCopy() (free func(), ok bool) {
 	n, _ := windows.UTF16PtrFromString(`Global\ZapretAutopilot`)
-	_, err := windows.CreateMutex(nil, false, n)
-	return !errors.Is(err, windows.ERROR_ALREADY_EXISTS)
+	h, err := windows.CreateMutex(nil, false, n)
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		windows.CloseHandle(h)
+		return nil, false
+	}
+	return func() { windows.CloseHandle(h) }, true
+}
+
+// Colors включает цвет в консоли. Старая консоль его не умеет, тогда false.
+func Colors() bool {
+	h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
+	var m uint32
+	if err != nil || windows.GetConsoleMode(h, &m) != nil {
+		return false
+	}
+	return windows.SetConsoleMode(h, m|windows.ENABLE_PROCESSED_OUTPUT|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == nil
+}
+
+// IsConsole: вывод идёт в окно, а не в файл.
+func IsConsole() bool {
+	h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
+	var m uint32
+	return err == nil && windows.GetConsoleMode(h, &m) == nil
+}
+
+// ClearOld чистит окно старой консоли, которая не знает управляющих кодов.
+func ClearOld() {
+	c := exec.Command("cmd.exe", "/c", "cls")
+	c.Stdout = os.Stdout
+	c.Run()
 }
 
 // NoQuickEdit выключает выделение мышью: щелчок по окну замораживал бы программу.
@@ -513,30 +563,56 @@ func Timestamps() (string, error) {
 	return parseTimestamps(string(b))
 }
 
-// PortsClash: раздаёт ли Windows обычным программам порты, отложенные для пробы.
-// Обычно она раздаёт 49152-65535, но некоторые «ускорители» это меняют.
-func PortsClash() bool {
+// Ports это порты, которые Windows раздаёт программам для исходящих соединений.
+type Ports struct {
+	Proto       string // tcp или udp
+	Start, Size int
+	Err         error
+}
+
+func (p Ports) String() string {
+	if p.Err != nil {
+		return fmt.Sprintf("%s: не прочитались (%v)", p.Proto, p.Err)
+	}
+	return fmt.Sprintf("%s: начало %d, количество %d (%d-%d)", p.Proto, p.Start, p.Size, p.Start, p.Start+p.Size-1)
+}
+
+// Shared говорит, сколько портов из отложенных для перебора Windows раздаёт и
+// другим программам. Их соединения с этих портов идут мимо обхода. Обычно
+// Windows раздаёт 49152-65535 и таких портов нет.
+func (p Ports) Shared() int {
+	if p.Err != nil {
+		return 0
+	}
+	return max(0, min(p.Start+p.Size-1, probe.LaneHi)-max(p.Start, probe.LaneLo)+1)
+}
+
+// DynamicPorts читает диапазоны tcp и udp.
+func DynamicPorts() (out []Ports) {
 	for _, pr := range []string{"tcp", "udp"} {
 		c := exec.Command("netsh", "interface", "ipv4", "show", "dynamicport", pr)
 		c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		b, err := c.Output()
-		if err == nil && portsClash(string(b)) {
-			return true
+		p := Ports{Proto: pr, Err: err}
+		if err == nil {
+			p = parsePorts(pr, string(b))
 		}
+		out = append(out, p)
 	}
-	return false
+	return
 }
 
 var portsRe = regexp.MustCompile(`:\s*(\d+)`)
 
-func portsClash(s string) bool {
+func parsePorts(proto, s string) Ports {
 	m := portsRe.FindAllStringSubmatch(s, -1)
 	if len(m) != 2 {
-		return false
+		return Ports{Proto: proto, Err: errors.New("не поняла ответ netsh")}
 	}
-	lo, _ := strconv.Atoi(m[0][1])
-	n, _ := strconv.Atoi(m[1][1])
-	return lo <= probe.LaneHi && lo+n > probe.LaneLo
+	p := Ports{Proto: proto}
+	p.Start, _ = strconv.Atoi(m[0][1])
+	p.Size, _ = strconv.Atoi(m[1][1])
+	return p
 }
 
 func parseTimestamps(s string) (string, error) {
