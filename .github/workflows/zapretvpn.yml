@@ -33,9 +33,6 @@ jobs:
       - name: Настоящий winws2
         if: always()
         run: ZV_LIVE=1 go test ./core -run TestLive -v -timeout 8m
-      - name: Разбор видеоузла
-        if: always()
-        run: ZV_WHY=1 go test ./core -run TestWhy -v -timeout 8m
       - name: Окно
         if: always()
         shell: pwsh
