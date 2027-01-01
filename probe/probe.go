@@ -91,6 +91,11 @@ type Prober struct {
 	Port    string                                                   // nil: 443
 	Timeout time.Duration                                            // 0: 6 секунд
 
+	// Control привязывает соединения к сетевой карте, чтобы проверка не ушла в VPN.
+	Control func(network, address string, c syscall.RawConn) error
+	// Via соединяет через встроенный обход (Мак). QUIC тогда не проверяется.
+	Via func(ctx context.Context, addr string, lane bool) (net.Conn, error)
+
 	mu   sync.Mutex
 	ips  map[string]*ipEntry
 	node string
@@ -183,9 +188,12 @@ func (p *Prober) dial(ctx context.Context, host string, lane bool) (net.Conn, er
 		return nil, err
 	}
 	addr := net.JoinHostPort(ip, p.port())
+	if p.Via != nil {
+		return p.Via(ctx, addr, lane)
+	}
 	if !lane {
 		for {
-			c, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+			c, err := (&net.Dialer{Control: p.Control}).DialContext(ctx, "tcp4", addr)
 			if err != nil || !inLane(c.LocalAddr()) {
 				return c, err
 			}
@@ -193,7 +201,7 @@ func (p *Prober) dial(ctx context.Context, host string, lane bool) (net.Conn, er
 		}
 	}
 	for range 40 {
-		d := net.Dialer{LocalAddr: &net.TCPAddr{Port: p.lanePort()}}
+		d := net.Dialer{LocalAddr: &net.TCPAddr{Port: p.lanePort()}, Control: p.Control}
 		var c net.Conn
 		if c, err = d.DialContext(ctx, "tcp4", addr); err == nil || !portBusy(err) {
 			return c, err
@@ -440,6 +448,9 @@ func (p *Prober) dcGate(ctx context.Context, lane bool) error {
 
 func (p *Prober) quic(ctx context.Context, lane bool) error {
 	const host = "www.youtube.com"
+	if p.Via != nil {
+		return errors.New("на Маке обход работает без QUIC")
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.quicWait())
 	defer cancel()
 	ip, err := p.ip(ctx, host)
@@ -452,11 +463,16 @@ func (p *Prober) quic(ctx context.Context, lane bool) error {
 	}
 	var pc *net.UDPConn
 	for range 40 {
-		la := &net.UDPAddr{}
+		la := &net.UDPAddr{IP: net.IPv4zero}
 		if lane {
 			la.Port = p.lanePort()
 		}
-		if pc, err = net.ListenUDP("udp4", la); err == nil || !portBusy(err) {
+		var l net.PacketConn
+		if l, err = (&net.ListenConfig{Control: p.Control}).ListenPacket(ctx, "udp4", la.String()); err == nil {
+			pc = l.(*net.UDPConn)
+			break
+		}
+		if !portBusy(err) {
 			break
 		}
 	}

@@ -98,3 +98,12 @@ func TestReady(t *testing.T) {
 		t.Error("не увидела начало перехвата")
 	}
 }
+
+func TestNarrow(t *testing.T) {
+	if narrow("", "a or b") != "a or b" {
+		t.Fatal("без добавки фильтр не меняется")
+	}
+	if got := narrow("ifIdx == 7", "a or b"); got != "(ifIdx == 7) and (a or b)" {
+		t.Fatal(got)
+	}
+}

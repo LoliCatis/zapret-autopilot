@@ -97,6 +97,7 @@ func adapter(idx uint32) (name, desc string, typ uint32, ok bool) {
 type World struct {
 	Games  []string // имена процессов игр
 	Ignore []string // процессы, на которые паузу не ставить
+	Own    string   // наш собственный туннель: из-за него паузу не ставить
 	Out    func(line string)
 }
 
@@ -122,7 +123,9 @@ func (w *World) Guard() pilot.Guard {
 	}
 	g := w.guard(ps)
 	if g.Faceit == "" && g.Game == "" {
-		g.VPN = VPN()
+		if g.VPN = VPN(); w.Own != "" && g.VPN == w.Own {
+			g.VPN = ""
+		}
 	}
 	return g
 }
@@ -215,27 +218,31 @@ func (p *proc) stop() error {
 	}
 }
 
-// Engine запускает winws2. Если программу закрыть или убить, Windows сама
-// закроет и winws2: оба процесса лежат в одном «задании».
-type Engine struct {
-	LogDir string
-	Settle time.Duration // сколько ждать, что winws2 не упал сразу
+// Tied это чужая программа, которую Windows закроет вместе с нашей.
+type Tied struct{ p *proc }
 
-	mu          sync.Mutex
-	main, probe *proc
+func (t *Tied) Alive() bool { return t != nil && t.p.alive() }
+func (t *Tied) Stop() error {
+	if t == nil {
+		return nil
+	}
+	return t.p.stop()
 }
 
-func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
-	bin := filepath.Join(s.Dir, "bin")
-	exe := filepath.Join(bin, "winws2.exe")
-	lf, err := os.Create(filepath.Join(e.LogDir, log))
+// StartTied запускает программу без окна и связывает её с нашей.
+func StartTied(cmd *exec.Cmd) (*Tied, error) {
+	p, err := tie(cmd)
 	if err != nil {
 		return nil, err
 	}
-	defer lf.Close()
-	cmd := exec.Command(exe)
-	cmd.Dir, cmd.Stdout, cmd.Stderr = bin, lf, lf
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW, CmdLine: CommandLine(exe, filter, s.Args)}
+	return &Tied{p}, nil
+}
+
+// tie кладёт процесс в «задание», которое закрывается вместе с программой.
+func tie(cmd *exec.Cmd) (*proc, error) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, err
@@ -261,6 +268,44 @@ func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
 		p.stop()
 		return nil, fmt.Errorf("задание Windows: %w", err)
 	}
+	return p, nil
+}
+
+// Engine запускает winws2. Если программу закрыть или убить, Windows сама
+// закроет и winws2: оба процесса лежат в одном «задании».
+type Engine struct {
+	LogDir string
+	Only   string        // добавка к фильтру перехвата: только эта карта, кроме сервера VPN
+	Settle time.Duration // сколько ждать, что winws2 не упал сразу
+
+	mu          sync.Mutex
+	main, probe *proc
+}
+
+// narrow сужает фильтр добавкой Only.
+func narrow(only, filter string) string {
+	if only == "" {
+		return filter
+	}
+	return "(" + only + ") and (" + filter + ")"
+}
+
+func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
+	filter = narrow(e.Only, filter)
+	bin := filepath.Join(s.Dir, "bin")
+	exe := filepath.Join(bin, "winws2.exe")
+	lf, err := os.Create(filepath.Join(e.LogDir, log))
+	if err != nil {
+		return nil, err
+	}
+	defer lf.Close()
+	cmd := exec.Command(exe)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = bin, lf, lf
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW, CmdLine: CommandLine(exe, filter, s.Args)}
+	p, err := tie(cmd)
+	if err != nil {
+		return nil, err
+	}
 	settle := e.Settle
 	if settle == 0 {
 		settle = 1500 * time.Millisecond
@@ -272,7 +317,7 @@ func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
 	for {
 		select {
 		case <-p.done:
-			windows.CloseHandle(job)
+			windows.CloseHandle(p.job)
 			return nil, fmt.Errorf("winws2 сразу закрылся: %s", tail(filepath.Join(e.LogDir, log)))
 		case <-end:
 			return p, nil
