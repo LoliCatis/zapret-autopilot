@@ -1,0 +1,15 @@
+Нужен Go 1.26 или новее. В этой папке:
+
+  go test ./flowseal ./release ./probe ./pilot
+  GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ZapretAutopilot.exe .
+
+Проверка стратегий на настоящем релизе: FLOWSEAL_DIRS=<папка релиза> go test ./flowseal ./release
+Программа целиком (Windows или Wine): REAL_RELEASE=<папка релиза 2.0.0> go test .
+Чужие winws2.exe и драйвер в тестах не запускаются.
+
+flowseal  читает файлы стратегий, bat не запускает
+release   скачивает релиз и сверяет суммы
+probe     проверки YouTube, Discord и обычных сайтов
+pilot     правила выбора, слежения, смены и отката
+winsys    процессы, службы, драйвер, запуск winws2
+main.go   меню и сборка всего вместе
