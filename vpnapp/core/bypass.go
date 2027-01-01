@@ -65,7 +65,11 @@ func (c *Core) startBypass(key bypassKey, servers []string) *bypass {
 			}
 			if err != nil {
 				c.Log("Запрет: %v", err)
-				c.zapret(func(z *ZapretState) { *z = ZapretState{Text: "Не работает: " + err.Error()} })
+				text := "Не работает: " + err.Error()
+				if errors.Is(err, errFree) {
+					text = "Не нужен: сайты открываются сами"
+				}
+				c.zapret(func(z *ZapretState) { *z = ZapretState{Text: text} })
 			}
 			select {
 			case <-ctx.Done():

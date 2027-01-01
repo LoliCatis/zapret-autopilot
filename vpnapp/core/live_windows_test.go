@@ -36,6 +36,11 @@ func TestLive(t *testing.T) {
 	}}
 	x.p.Resolve = func(ctx context.Context, h string) ([]string, error) { return r.LookupHost(ctx, h) }
 	t.Logf("методов %d", len(x.list))
+	for n, r := range x.p.Full(ctx, false, false) {
+		if !r.OK {
+			t.Logf("без запрета не открылось %s (%s)", n, r.Detail)
+		}
+	}
 	works := 0
 	for _, s := range x.list[:3] {
 		if err := x.eng.StartMain(s); err != nil {
@@ -47,7 +52,9 @@ func TestLive(t *testing.T) {
 			t.Errorf("%s: winws2 закрылся", s.Name)
 		}
 		bad := rep.Failed(nil)
-		t.Logf("%s: не открылось %v", s.Name, bad)
+		for _, n := range bad {
+			t.Logf("%s: не открылось %s (%s)", s.Name, n, rep[n].Detail)
+		}
 		if len(bad) < 3 {
 			works++
 		}

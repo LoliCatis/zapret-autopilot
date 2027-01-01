@@ -45,6 +45,8 @@ jobs:
           $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
           [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $i.Save("$pwd\tmp\live\window.png")
+          python -m pip -q install pillow
+          python tools/peek.py tmp/live/window.png
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: check-windows, path: "vpnapp/tmp/live/**/*.log\nvpnapp/tmp/live/window.png", retention-days: 7 }
@@ -73,6 +75,7 @@ jobs:
         run: |
           open out/ZapretVPN.app; sleep 12
           pgrep -lx ZapretVPN; screencapture -x tmp/window.png || true
+          python3 -m venv tmp/v && tmp/v/bin/pip -q install pillow && tmp/v/bin/python tools/peek.py tmp/window.png || true
           sudo cp "/Library/Application Support/ZapretVPN/engine.log" tmp/live/ || true; sudo chmod -R a+rX tmp/live
       - uses: actions/upload-artifact@v4
         if: always()

@@ -4,6 +4,8 @@
 по её журналу видно, какая программа пошла через VPN.
 
   live.py DEV GET ДВИЖОК ПАПКА_ДЛЯ_РАБОТЫ
+Имена сервер ищет по HTTPS: обычный DNS чужим программам наш туннель на Windows
+закрывает, чтобы запросы не утекали мимо VPN.
 """
 import base64, json, os, pathlib, shutil, subprocess, sys, time, urllib.request
 
@@ -53,7 +55,7 @@ print("Карта:", card)
 log-level: info
 ipv6: false
 interface-name: "{card}"
-dns: {{enable: true, ipv6: false, nameserver: [8.8.8.8, 1.1.1.1]}}
+dns: {{enable: true, ipv6: false, nameserver: ['https://8.8.8.8/dns-query', 'https://1.1.1.1/dns-query']}}
 listeners:
 - {{name: s, type: shadowsocks, listen: 127.0.0.1, port: 18388, cipher: aes-256-gcm, password: "{SECRET}", udp: true}}
 """, "utf-8")
@@ -96,10 +98,11 @@ try:
     r = get(one, "www.gnu.org"); check("выбранная программа не утекла мимо VPN", not r.startswith("HTTP"), r)
     r = get(two, "www.gnu.org"); check("другая работает", r.startswith("HTTP"), r)
     print("Выключение"); api("power", {"On": False}); s = until(lambda s: s["phase"] == "off", 40)
-    r = get(one, "www.gnu.org"); check("интернет как раньше", r.startswith("HTTP"), r)
+    r = [get(one, h) for h in ("www.wikipedia.org", "example.com", "www.iana.org")]; check("интернет как раньше", all(x.startswith("HTTP") for x in r), r)
     found = [str(f) for f in home.rglob("*") if f.is_file() and SECRET.encode() in f.read_bytes()]
     check("пароля сервера нет в файлах", not found, found)
     print("\n".join(api("state")["logs"][-40:]))
+    if bad: print("Журнал сервера:\n" + log.read_text("utf-8", "replace")[-2500:])
 finally:
     dev.terminate(); s_.kill()
 print("Итог:", "всё хорошо" if not bad else f"плохо {bad}")
