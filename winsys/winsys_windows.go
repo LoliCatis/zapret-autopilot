@@ -290,7 +290,21 @@ func narrow(only, filter string) string {
 	return "(" + only + ") and (" + filter + ")"
 }
 
+// errDied: winws2 запустился и тут же закрылся.
+var errDied = errors.New("winws2 сразу закрылся")
+
+// start пробует дважды: при частых перезапусках winws2 изредка закрывается
+// молча, и хороший метод выпал бы из перебора зря.
 func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
+	p, err := e.start1(s, filter, log)
+	if errors.Is(err, errDied) {
+		time.Sleep(700 * time.Millisecond)
+		p, err = e.start1(s, filter, log)
+	}
+	return p, err
+}
+
+func (e *Engine) start1(s flowseal.Strategy, filter, log string) (*proc, error) {
 	filter = narrow(e.Only, filter)
 	bin := filepath.Join(s.Dir, "bin")
 	exe := filepath.Join(bin, "winws2.exe")
@@ -318,7 +332,7 @@ func (e *Engine) start(s flowseal.Strategy, filter, log string) (*proc, error) {
 		select {
 		case <-p.done:
 			windows.CloseHandle(p.job)
-			return nil, fmt.Errorf("winws2 сразу закрылся: %s", tail(filepath.Join(e.LogDir, log)))
+			return nil, fmt.Errorf("%w: %s (код %d)", errDied, tail(filepath.Join(e.LogDir, log)), p.cmd.ProcessState.ExitCode())
 		case <-end:
 			return p, nil
 		case <-look.C:
