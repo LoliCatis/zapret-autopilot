@@ -32,7 +32,7 @@ jobs:
         run: PYTHONIOENCODING=utf-8 python tools/live.py tmp/dev.exe tmp/get.exe tmp/m/*.exe tmp/live
       - name: Настоящий winws2
         if: always()
-        run: ZV_LIVE=1 go test ./core -run TestLive -v -timeout 6m
+        run: ZV_LIVE=1 go test ./core -run TestLive -v -timeout 8m
       - name: Окно
         if: always()
         shell: pwsh

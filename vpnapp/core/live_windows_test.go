@@ -19,7 +19,7 @@ func TestLive(t *testing.T) {
 	if os.Getenv("ZV_LIVE") == "" {
 		t.Skip("нет ZV_LIVE")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	c := &Core{Dir: t.TempDir(), HTTP: http.DefaultClient, wake: make(chan struct{}, 1)}
 	c.logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
@@ -38,7 +38,9 @@ func TestLive(t *testing.T) {
 	}}
 	x.p.Resolve = func(ctx context.Context, h string) ([]string, error) { return r.LookupHost(ctx, h) }
 	t.Logf("методов %d", len(x.list))
-	for n, r := range x.p.Full(ctx, false, false) {
+	free := x.p.Full(ctx, false, false)
+	base := len(free.Failed(nil))
+	for n, r := range free {
 		if !r.OK {
 			t.Logf("без запрета не открылось %s (%s)", n, r.Detail)
 		}
@@ -55,7 +57,7 @@ func TestLive(t *testing.T) {
 	e.StopMain()
 	e.Only = was
 	works := 0
-	for _, s := range x.list[:3] {
+	for _, s := range x.list {
 		if err := x.eng.StartMain(s); err != nil {
 			t.Errorf("%s: %v", s.Name, err)
 			continue
@@ -68,7 +70,7 @@ func TestLive(t *testing.T) {
 		for _, n := range bad {
 			t.Logf("%s: не открылось %s (%s)", s.Name, n, rep[n].Detail)
 		}
-		if len(bad) < 3 {
+		if len(bad) <= base {
 			works++
 		}
 		if s.Name == x.list[0].Name && len(bad) > len(plain) {
@@ -78,6 +80,7 @@ func TestLive(t *testing.T) {
 			t.Error(err)
 		}
 	}
+	t.Logf("годных методов: %d из %d", works, len(x.list))
 	if works == 0 {
 		t.Error("с запретом не открывается ничего")
 	}
