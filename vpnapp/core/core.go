@@ -135,7 +135,7 @@ func (c *Core) Power(on bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if on && c.st.Mode != engine.ModeNone && len(c.sec.Profiles) == 0 {
-		return errors.New("сначала добавь подключение или выбери режим «Без VPN»")
+		return errors.New("сначала добавь подключение или выбери «Ничего», тогда заработает один запрет")
 	}
 	c.want, c.v.Error = on, ""
 	if on {

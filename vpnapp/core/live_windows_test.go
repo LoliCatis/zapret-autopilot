@@ -1,0 +1,61 @@
+package core
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+
+	"zapretvpn/netif"
+)
+
+// TestLive запускает настоящий запрет с нашим ограничением на одну карту.
+// Нужны права администратора и интернет: ZV_LIVE=1 go test ./core -run TestLive
+func TestLive(t *testing.T) {
+	if os.Getenv("ZV_LIVE") == "" {
+		t.Skip("нет ZV_LIVE")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	c := &Core{Dir: t.TempDir(), HTTP: http.DefaultClient, wake: make(chan struct{}, 1)}
+	c.logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	card, err := netif.Find()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("карта %+v", card)
+	x, err := c.tools(ctx, card, []string{"192.0.2.1", "2001:db8::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.close()
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Control: card.Control}).DialContext(ctx, network, "8.8.8.8:53")
+	}}
+	x.p.Resolve = func(ctx context.Context, h string) ([]string, error) { return r.LookupHost(ctx, h) }
+	t.Logf("методов %d", len(x.list))
+	works := 0
+	for _, s := range x.list[:3] {
+		if err := x.eng.StartMain(s); err != nil {
+			t.Errorf("%s: %v", s.Name, err)
+			continue
+		}
+		rep := x.p.Full(ctx, false, false)
+		if !x.eng.MainAlive() {
+			t.Errorf("%s: winws2 закрылся", s.Name)
+		}
+		bad := rep.Failed(nil)
+		t.Logf("%s: не открылось %v", s.Name, bad)
+		if len(bad) < 3 {
+			works++
+		}
+		if err := x.eng.StopMain(); err != nil {
+			t.Error(err)
+		}
+	}
+	if works == 0 {
+		t.Error("с запретом не открывается ничего")
+	}
+}

@@ -91,7 +91,7 @@ func (c *Core) View() View {
 		return strings.Compare(a.Name, b.Name)
 	})
 	c.logMu.Lock()
-	v.Logs = slices.Clone(c.logs)
+	v.Logs = append([]string{}, c.logs...)
 	c.logMu.Unlock()
 	return v
 }
