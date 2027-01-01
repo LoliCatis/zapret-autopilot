@@ -38,6 +38,9 @@ func TestLive(t *testing.T) {
 	}}
 	x.p.Resolve = func(ctx context.Context, h string) ([]string, error) { return r.LookupHost(ctx, h) }
 	t.Logf("методов %d", len(x.list))
+	// Первый проход узнаёт со страницы YouTube имя настоящего видеоузла, и
+	// дальше проверяется уже он. Сравнивать можно только со вторым проходом.
+	x.p.Full(ctx, false, false)
 	free := x.p.Full(ctx, false, false)
 	base := len(free.Failed(nil))
 	for n, r := range free {
