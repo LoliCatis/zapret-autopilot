@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"zapret-autopilot/winsys"
+
 	"zapretvpn/netif"
 )
 
@@ -41,6 +43,17 @@ func TestLive(t *testing.T) {
 			t.Logf("без запрета не открылось %s (%s)", n, r.Detail)
 		}
 	}
+	// Для сравнения: тот же первый метод без ограничения на одну карту.
+	e := x.eng.(*winsys.Engine)
+	was := e.Only
+	e.Only = ""
+	if err := e.StartMain(x.list[0]); err != nil {
+		t.Errorf("без ограничения: %v", err)
+	}
+	plain := x.p.Full(ctx, false, false).Failed(nil)
+	t.Logf("без ограничения не открылось %v", plain)
+	e.StopMain()
+	e.Only = was
 	works := 0
 	for _, s := range x.list[:3] {
 		if err := x.eng.StartMain(s); err != nil {
@@ -57,6 +70,9 @@ func TestLive(t *testing.T) {
 		}
 		if len(bad) < 3 {
 			works++
+		}
+		if s.Name == x.list[0].Name && len(bad) > len(plain) {
+			t.Errorf("ограничение на карту портит метод: %v, без него %v", bad, plain)
 		}
 		if err := x.eng.StopMain(); err != nil {
 			t.Error(err)

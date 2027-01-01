@@ -95,8 +95,8 @@ try:
     print("Всё через VPN"); api("mode", {"Mode": "all"}); time.sleep(5)
     r = get(two, "www.debian.org"); check("другая программа через VPN", r.startswith("HTTP") and through("www.debian.org"), r)
     print("Сервер пропал"); api("mode", {"Mode": "apps"}); time.sleep(5); s_.kill(); s_.wait()
-    r = get(one, "www.gnu.org"); check("выбранная программа не утекла мимо VPN", not r.startswith("HTTP"), r)
-    r = get(two, "www.gnu.org"); check("другая работает", r.startswith("HTTP"), r)
+    r = get(one, "www.wikipedia.org"); check("выбранная программа не утекла мимо VPN", not r.startswith("HTTP"), r)
+    r = get(two, "www.wikipedia.org"); check("другая работает", r.startswith("HTTP"), r)
     print("Выключение"); api("power", {"On": False}); s = until(lambda s: s["phase"] == "off", 40)
     r = [get(one, h) for h in ("www.wikipedia.org", "example.com", "www.iana.org")]; check("интернет как раньше", all(x.startswith("HTTP") for x in r), r)
     found = [str(f) for f in home.rglob("*") if f.is_file() and SECRET.encode() in f.read_bytes()]
