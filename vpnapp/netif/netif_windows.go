@@ -10,8 +10,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Виртуальные карты не годятся: это VPN, виртуальные машины и прочее.
-var virtual = regexp.MustCompile(`(?i)amnezia|wireguard|wintun|openvpn|tap-|\btun\b|vpn|warp|hamachi|sing-?box|tailscale|zerotier|radmin|virtualbox|vmware|hyper-v|vethernet|meta tunnel|bluetooth`)
+// Чужие VPN не годятся никогда.
+var tunnel = regexp.MustCompile(`(?i)amnezia|wireguard|wintun|openvpn|tap-|\btun\b|vpn|warp|hamachi|sing-?box|tailscale|zerotier|radmin|meta tunnel|bluetooth`)
+
+// Карты виртуальных машин берём, только если другой нет: при внешнем
+// коммутаторе Hyper-V через такую карту идёт весь интернет.
+var virtual = regexp.MustCompile(`(?i)virtualbox|vmware|hyper-v|vethernet`)
 
 // Find выбирает включённую настоящую карту с самым дешёвым выходом в интернет.
 func Find() (Card, error) {
@@ -26,7 +30,7 @@ func Find() (Card, error) {
 		if err != nil {
 			return Card{}, err
 		}
-		best, metric := Card{}, ^uint32(0)
+		best, metric := Card{}, ^uint64(0)
 		for a := first; a != nil; a = a.Next {
 			const ethernet, ppp, wifi, wwan, wwan2 = 6, 23, 71, 243, 244
 			name, desc := windows.UTF16PtrToString(a.FriendlyName), windows.UTF16PtrToString(a.Description)
@@ -35,10 +39,14 @@ func Find() (Card, error) {
 			default:
 				continue
 			}
-			if a.OperStatus != windows.IfOperStatusUp || a.FirstGatewayAddress == nil || a.IfIndex == 0 || virtual.MatchString(name+" "+desc) {
+			if a.OperStatus != windows.IfOperStatusUp || a.FirstGatewayAddress == nil || a.IfIndex == 0 || tunnel.MatchString(name+" "+desc) {
 				continue
 			}
-			if a.Ipv4Metric >= metric {
+			m := uint64(a.Ipv4Metric)
+			if virtual.MatchString(name + " " + desc) {
+				m += 1 << 32
+			}
+			if m >= metric {
 				continue
 			}
 			c := Card{Index: int(a.IfIndex), Name: name}
@@ -50,7 +58,7 @@ func Find() (Card, error) {
 					}
 				}
 			}
-			best, metric = c, a.Ipv4Metric
+			best, metric = c, m
 		}
 		if best.Index == 0 {
 			return Card{}, ErrNone

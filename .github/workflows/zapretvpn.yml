@@ -25,7 +25,7 @@ jobs:
           go build -o tmp/dev.exe ./tools/dev && go build -o tmp/get.exe ./tools/get
           curl -sSL -o tmp/m.zip $MH/mihomo-windows-amd64-compatible-v1.19.36.zip
           echo "db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609  tmp/m.zip" | sha256sum -c
-          unzip -q -d tmp/m tmp/m.zip
+          python -m zipfile -e tmp/m.zip tmp/m
       - uses: actions/upload-artifact@v4
         with: { name: ZapretVPN-Windows, path: vpnapp/out/ZapretVPN.exe, retention-days: 30 }
       - name: VPN и запрет вживую
@@ -37,6 +37,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          New-Item -Force -ItemType Directory tmp\live | Out-Null
           Start-Process out\ZapretVPN.exe; Start-Sleep 15
           Get-Process ZapretVPN | Select-Object Id, MainWindowTitle
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -70,9 +71,9 @@ jobs:
       - name: Окно
         if: always()
         run: |
-          mkdir -p tmp/live; open out/ZapretVPN.app; sleep 12
-          pgrep -lx ZapretVPN; screencapture -x tmp/live/window.png || true
+          open out/ZapretVPN.app; sleep 12
+          pgrep -lx ZapretVPN; screencapture -x tmp/window.png || true
           sudo cp "/Library/Application Support/ZapretVPN/engine.log" tmp/live/ || true; sudo chmod -R a+rX tmp/live
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: check-mac, path: "vpnapp/tmp/live/**/*.log\nvpnapp/tmp/live/window.png", retention-days: 7 }
+        with: { name: check-mac, path: "vpnapp/tmp/live/**/*.log\nvpnapp/tmp/window.png", retention-days: 7 }

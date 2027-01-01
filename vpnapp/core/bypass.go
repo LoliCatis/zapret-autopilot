@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"zapret-autopilot/flowseal"
@@ -186,7 +187,13 @@ func (c *Core) first(ctx context.Context, p *pilot.Pilot, t tools) error {
 		return errors.New("проверку прервали, повторю")
 	}
 	p.M.Base = base
-	if len(base.Failed(nil)) == 0 {
+	blocked := false
+	for _, n := range base.Failed(nil) {
+		c.Log("Без запрета не открылось: %s (%s)", n, base[n].Detail)
+		// Сайт ответил сам, но отказал: связь не закрыта, обход тут не поможет.
+		blocked = blocked || !strings.HasPrefix(base[n].Detail, "ответ ")
+	}
+	if !blocked {
 		return errFree
 	}
 	err := p.FullRank(wctx)

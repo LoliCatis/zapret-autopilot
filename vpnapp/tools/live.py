@@ -76,9 +76,10 @@ try:
     check("без программы интернет есть", get(one, "example.com").startswith("HTTP"), get(one, "example.com"))
     a = api("apps"); print("Приложений найдено:", len(a) if isinstance(a, list) else a, [x["name"] for x in a[:12]] if isinstance(a, list) else "")
     print("Только запрет"); api("mode", {"Mode": "none"}); print(" ", api("power", {"On": True}))
-    s = until(lambda s: s["error"] or "сами" in s["zapret"]["text"] or s["zapret"]["on"], 150)
+    s = until(lambda s: s["error"] or "сами" in s["zapret"]["text"] or "Не работает" in s["zapret"]["text"] or s["zapret"]["on"], 150)
+    print("\n".join("  " + x for x in s["logs"][-12:]))
     print("  запрет:", json.dumps(s["zapret"], ensure_ascii=False), s["error"])
-    check("запрет дошёл до проверки сайтов", "сами" in s["zapret"]["text"] or s["zapret"]["on"], s["logs"][-15:])
+    check("запрет работает или не нужен", "сами" in s["zapret"]["text"] or s["zapret"]["on"], s["logs"][-15:])
     print("VPN для одной программы")
     link = "ss://" + base64.urlsafe_b64encode(f"aes-256-gcm:{SECRET}".encode()).decode().rstrip("=") + "@127.0.0.1:18388#Proba"
     print(" ", api("add", {"Name": "", "Text": link}), api("apps", {"Apps": [{"id": app, "name": "one"}]}), api("sites", {"Sites": ["python.org"]}), api("mode", {"Mode": "apps"}))
