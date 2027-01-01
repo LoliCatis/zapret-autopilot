@@ -6,7 +6,7 @@
 
 ## Скачать
 
-[ZapretAutopilot-0.1.zip](https://github.com/LoliCatis/zapret-autopilot/releases/download/v0.1/ZapretAutopilot-0.1.zip)
+[ZapretAutopilot-0.1.zip](https://github.com/LoliCatis/zapret-autopilot/raw/main/ZapretAutopilot-0.1.zip)
 
 SHA-256 архива: `f619ef4703cc79e35261e3097e3b1df097d2388b7a2bf9781908e3c5e81cd044`
 
